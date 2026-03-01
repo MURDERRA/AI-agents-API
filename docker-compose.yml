@@ -1,0 +1,113 @@
+version: "3.9"
+
+services:
+
+  # ── Infrastructure ──────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-webhooks_db}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-webhooks_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - agents-net
+
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - agents-net
+
+  # ── App services ────────────────────────────────────────────────────────
+  api:
+    build: .
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8100 --reload
+    ports:
+      - "8100:8100"
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - .:/app
+      - ./logs:/app/logs
+    networks:
+      - agents-net
+
+  worker:
+    build: .
+    command: celery -A app.tasks.celery_app worker --loglevel=info --concurrency=4
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - .:/app
+      - ./logs:/app/logs
+    networks:
+      - agents-net
+
+  bot:
+    build: .
+    restart: unless-stopped
+    # POLLING режим: раскомментировать строку ниже и закомментировать webhook
+    # Webhook (продакшн с ngrok/VPS):
+    # command: >
+      # sh -c "echo 'Bot running in WEBHOOK mode — updates come via /webhook/telegram' && tail -f /dev/null"
+    # Polling (локальная разработка без публичного URL):
+    command: python -m app.bot_runner
+    env_file: .env
+    depends_on:
+      - api
+      - worker
+    volumes:
+      - .:/app
+      - ./logs:/app/logs
+    networks:
+      - agents-net
+
+  flower:
+    build: .
+    restart: unless-stopped
+    command: celery -A app.tasks.celery_app flower --port=5555
+    ports:
+      - "5555:5555"
+    env_file: .env
+    depends_on:
+      - redis
+      - worker
+    networks:
+      - agents-net
+
+
+volumes:
+  postgres_data:
+    name: postgres_data
+
+networks:
+  agents-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 192.168.100.0/24
